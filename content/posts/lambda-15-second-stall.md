@@ -8,7 +8,7 @@ doodles: [server, network, gauge, cloud, terminal, warning]
 
 ## A request that takes 200 ms, except when it takes 16 seconds
 
-In October 2026 our Lambda duration alarms started firing in two regions for requests that should never be slow. A public transaction API call, an event ingestion call, and our console JWT authorizer each did about 200 ms of real work. Most of the time they finished in 200 ms. A handful of times a week, they took 15.6 to 16.1 seconds.
+Our Lambda duration alarms started firing for requests that should never be slow. A public API call, an event ingestion call, and a request authorizer each did about 200 ms of real work. Most of the time they finished in 200 ms. A handful of times a week, they took 15.6 to 16.1 seconds.
 
 There were no errors, no retries in our logs, no spike in traffic, and no slow database query. The request just sat there, doing nothing, and then finished normally. This post is about how we found out why, and why the exact number on the clock was the best clue we had.
 
@@ -31,16 +31,16 @@ We first chased the usual suspects, and each one fell away:
 - **A slow query or a slow service.** The real work in each slow call still took about 200 ms. Everything else was waiting.
 - **Errors and retries.** None were logged, and the calls returned normal responses.
 - **NAT gateway limits.** `PacketsDropCount` and `ErrorPortAllocation` on the NAT gateway were both zero for the whole week.
-- **One bad tenant or one bad route.** The pattern showed up in three different functions across two regions.
+- **One bad customer or one bad route.** The pattern showed up in three different functions, in more than one region.
 
-The clue that broke it open was the shape of the durations. In one region the authorizer had 7 slow calls in a week, and all 7 sat between 15.6 and 16.1 seconds. A few other calls in the other regions sat near 7 seconds. Nothing landed at 5, 10 or 12 seconds.
+The clue that broke it open was the shape of the durations. In one week the authorizer had 7 slow calls, and all 7 sat between 15.6 and 16.1 seconds. A few other slow calls sat near 7 seconds. Nothing landed at 5, 10 or 12 seconds.
 
 A slow database or an overloaded service gives you a smear of latencies. A fixed set of exact values means a timer, and something was waiting for that timer to fire.
 
 The second clue was what the slow calls had in common. Each one was the first call to a host on a fresh connection:
 
-- The authorizer built a new STS client and called `AssumeRole` on every request, so every request opened a new TLS connection to STS through the NAT gateway. That region had no STS VPC endpoint.
-- The ingestion calls stalled inside a DynamoDB read that only runs when a tenant has no cached config, which is also the moment a new socket gets opened.
+- The authorizer built a new STS client and called `AssumeRole` on every request, so every request opened a new TLS connection to STS through the NAT gateway, with no VPC endpoint to keep it on the private network.
+- The ingestion calls stalled inside a DynamoDB read that only runs when a request needs config that is not cached yet, which is also the moment a new socket gets opened.
 
 ## Root cause: a lost SYN and a kernel that waits politely
 
@@ -82,7 +82,7 @@ const sts = new STSClient({
   }),
 })
 
-export async function getTenantScopeCredentials(/* ... */) {
+export async function getScopedCredentials(/* ... */) {
   return sts.send(new AssumeRoleCommand({ /* ... */ }))
 }
 ```
