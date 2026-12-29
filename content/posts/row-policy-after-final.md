@@ -1,16 +1,16 @@
 ---
-title: "the security filter that turned off our fast path"
+title: "the clickhouse security filter that turned off our fast path"
 date: "2026-12-26"
-excerpt: "a per-tenant row filter quietly pushed our filters behind a merge step, and one customer's reads grew from megabytes to 131 gb per scan."
+excerpt: "a per-tenant clickhouse row policy quietly pushed our filters behind final, and one customer's reads grew from megabytes to 131 gb per scan."
 url: ""
 doodles: [database, shield, gauge, warning, server, bulb]
 ---
 
 ## Thirteen minutes to take down a cluster
 
-A per-tenant security filter in our columnar database quietly switched off the one trick that keeps our reads small, and one customer's queries grew from megabytes to tens of gigabytes.
+A per-tenant row policy in ClickHouse quietly switched off the one trick that keeps our reads small, and one customer's queries grew from megabytes to tens of gigabytes.
 
-We recently moved a large customer's reads from our old document store to the columnar database. Within about thirteen minutes, every scan in one background job was reading between 28 and 131 GB. The cluster hit its 17.7 GiB memory limit and all three servers restarted. We moved the customer back to the old path 26 minutes after the switch, and it recovered.
+We recently moved a large customer's reads from MongoDB to ClickHouse. Within about thirteen minutes, every scan in one background job was reading between 28 and 131 GB. The ClickHouse cluster hit its 17.7 GiB memory limit and all three servers restarted. We moved the customer back to MongoDB 26 minutes after the switch, and it recovered.
 
 The same queries ran fine for other customers. They ran fine when we tested them by hand, too. That second fact turned out to be the whole story.
 
@@ -18,9 +18,9 @@ The same queries ran fine for other customers. They ran fine when we tested them
 
 Three ideas meet in this bug: FINAL, PREWHERE and row policies.
 
-**FINAL.** Our tables use a replacing merge engine. An update writes a new copy of the row, and old copies stay on disk until a background merge. Reading with `FINAL` merges copies at query time, so you only see the latest one.
+**FINAL.** Our tables use the `ReplacingMergeTree` engine. An update writes a new copy of the row, and old copies stay on disk until a background merge. Reading with `FINAL` merges copies at query time, so you only see the latest one.
 
-**PREWHERE.** The database can read the small filter columns first, throw away rows that fail, and only then read the wide columns for the rows that are left. When the filter is tight, the heavy columns are barely touched.
+**PREWHERE.** ClickHouse can read the small filter columns first, throw away rows that fail, and only then read the wide columns for the rows that are left. When the filter is tight, the heavy columns are barely touched.
 
 **Row policies.** A row policy is a filter the server adds to every query for a given user. The new read path connects as a per-tenant user, and each one gets a policy of `tenant_id = '<its id>'`. It is a safety net: even a buggy query cannot see another tenant's rows.
 
@@ -44,13 +44,13 @@ The first suspects were the usual ones:
 
 Run by hand as the shared admin user, the query was fast. Run as the customer's own tenant user, in the same window, it blew up. The admin user has no row policy. That pointed straight at the policy.
 
-One trap while measuring: wrapping a query in `SELECT count() FROM (...)` lets the database skip columns you do not use, so the wide columns never get read and the problem hides. Run the real query with `FORMAT Null` instead. It reads everything and throws the output away.
+One trap while measuring: wrapping a query in `SELECT count() FROM (...)` lets ClickHouse skip columns you do not use, so the wide columns never get read and the problem hides. Run the real query with `FORMAT Null` instead. It reads everything and throws the output away.
 
 ## Root cause: the policy ran after FINAL
 
-Our server version defaults `apply_row_policy_after_final` to 1, and on a table whose sort key does not hold `tenant_id`, that pushes both the row policy and PREWHERE to after the FINAL merge.
+Our ClickHouse version defaults `apply_row_policy_after_final` to 1, and on a table whose sort key does not hold `tenant_id`, that pushes both the row policy and PREWHERE to after the FINAL merge.
 
-The reason is correctness. FINAL picks the latest copy of each row by sort key. If a filter on some other column runs first, it can drop the newest copy and let an older one win. So the database waits: it merges first, then filters. And because PREWHERE is part of that filtering, it waits too.
+The reason is correctness. FINAL picks the latest copy of each row by sort key. If a filter on some other column runs first, it can drop the newest copy and let an older one win. So ClickHouse waits: it merges first, then filters. And because PREWHERE is part of that filtering, it waits too.
 
 Waiting means FINAL has to merge every row in every granule the query touches, with every selected column decoded. This customer was the worst case on two counts:
 
@@ -83,7 +83,7 @@ Once it ships, the check is simple: compare rows read in the main stage against 
 
 1. **Test as the user production uses.** An admin user with no row policy runs a different plan. Our hand tests looked fine because they skipped the exact thing that broke.
 2. **Security filters are part of the query plan.** A row policy is not free decoration. Where it runs, before or after FINAL, can change bytes read by orders of magnitude.
-3. **Check what server defaults mean for your table layout.** This default is a sane choice for correctness. It only hurts when the policy column is outside the sort key, which was exactly our per-tenant database layout.
+3. **Check what ClickHouse defaults mean for your table layout.** This default is a sane choice for correctness. It only hurts when the policy column is outside the sort key, which was exactly our per-tenant database layout.
 4. **Measure with `FORMAT Null`, not `count()`.** Count wrappers prune columns and hide wide-column cost.
 5. **Watch rows read against rows selected.** When the two are equal on a filtered FINAL query, PREWHERE is not doing its job.
 6. **Average tenants hide plan bugs.** The same tax was there for everyone. It took the customer with scattered updates and 16.7 KB rows to make it visible.
